@@ -1,0 +1,22 @@
+[Unit]
+Description=5x Strategy BOT
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+User=botuser
+Group=botuser
+WorkingDirectory=/home/botuser/bot
+EnvironmentFile=/home/botuser/bot/.env
+ExecStart=/home/botuser/bot/venv/bin/python /home/botuser/bot/monitor_loop.py
+Restart=on-failure
+RestartSec=30
+StandardOutput=append:/home/botuser/bot/logs/bot.log
+StandardError=append:/home/botuser/bot/logs/bot_error.log
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
