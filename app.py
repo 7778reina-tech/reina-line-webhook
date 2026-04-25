@@ -1,155 +1,150 @@
-"""
-app.py
-LINE Messaging API Webhook受信 + userId最小保存構成
-
-目的:
-- LINE message event から userId を取得・確認する
-- userIdをログ出力・メモリ保持・ファイル1行保存する
-- Render環境を壊さない
-- 余計な機能は入れない
-
-環境変数:
-- LINE_CHANNEL_SECRET  : 署名検証用（必須・未設定時は全リクエスト拒否）
-- LINE_CHANNEL_ACCESS_TOKEN : 返信送信用（今回は未使用、将来用）
-- USER_ID_FILE : 保存先ファイルパス（省略時: user_id.txt）
-"""
-
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
 import json
-import logging
 import os
 from pathlib import Path
+from typing import Any
 
-from flask import Flask, request, abort
-
-# ── 設定 ──────────────────────────────────────────────────
-LINE_CHANNEL_SECRET: str = os.environ.get("LINE_CHANNEL_SECRET", "")
-USER_ID_FILE: Path = Path(os.environ.get("USER_ID_FILE", "user_id.txt"))
-
-# ── ロガー ────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-logger = logging.getLogger(__name__)
-
-# ── 起動時に SECRET 未設定を警告 ──────────────────────────
-if not LINE_CHANNEL_SECRET:
-    logger.warning(
-        "LINE_CHANNEL_SECRET is not set. "
-        "All webhook requests will be rejected."
-    )
-
-# ── メモリ保持（起動中のみ有効）──────────────────────────
-_known_user_ids: set[str] = set()
+import requests
+from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+MAX_MESSAGE_LENGTH = 4500
+USER_ID_FILE = Path(os.environ.get("USER_ID_FILE", "user_id.txt"))
 
-def _verify_signature(body: bytes, signature: str) -> bool:
-    """
-    LINE署名検証。
-    LINE_CHANNEL_SECRET が未設定の場合は False を返し、全リクエストを拒否する。
-    """
-    if not LINE_CHANNEL_SECRET:
-        logger.warning("signature verification failed: LINE_CHANNEL_SECRET not set")
+
+def _get_env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def _verify_line_signature(body: bytes, signature: str, channel_secret: str) -> bool:
+    if not signature or not channel_secret:
         return False
 
-    mac = hmac.new(
-        LINE_CHANNEL_SECRET.encode("utf-8"),
+    digest = hmac.new(
+        channel_secret.encode("utf-8"),
         body,
         hashlib.sha256,
     ).digest()
-    expected = base64.b64encode(mac).decode("utf-8")
+    expected = base64.b64encode(digest).decode("utf-8")
     return hmac.compare_digest(expected, signature)
 
 
+def _extract_user_id(payload: dict[str, Any]) -> str:
+    events = payload.get("events")
+    if not isinstance(events, list):
+        return ""
+
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        source = event.get("source")
+        if not isinstance(source, dict):
+            continue
+        user_id = source.get("userId")
+        if isinstance(user_id, str) and user_id.strip():
+            return user_id.strip()
+    return ""
+
+
 def _save_user_id(user_id: str) -> None:
-    """
-    userIdをファイルに1行保存する。
-    既に同じ値があれば追記しない。
-    """
+    with USER_ID_FILE.open("w", encoding="utf-8") as f:
+        f.write(user_id)
+
+
+def _push_message_to_line(user_id: str, token: str, message: str) -> tuple[bool, str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "to": user_id,
+        "messages": [{"type": "text", "text": message}],
+    }
+
     try:
-        existing: set[str] = set()
-        if USER_ID_FILE.exists():
-            lines = USER_ID_FILE.read_text(encoding="utf-8").splitlines()
-            existing = {line.strip() for line in lines if line.strip()}
+        res = requests.post(
+            LINE_PUSH_URL,
+            headers=headers,
+            json=payload,
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        return False, f"request_error: {exc}"
 
-        if user_id in existing:
-            return
+    if not (200 <= res.status_code < 300):
+        body = res.text[:300] if isinstance(res.text, str) else ""
+        return False, f"line_api_error status={res.status_code} body={body}"
 
-        with USER_ID_FILE.open("a", encoding="utf-8") as f:
-            f.write(user_id + "\n")
-        logger.info("userId saved to file: %s", USER_ID_FILE)
-    except Exception as e:
-        logger.error("userId file save failed: %s", e)
-
-
-def _handle_user_id(user_id: str) -> None:
-    """
-    userIdの記録処理をまとめる。
-    - ログ出力
-    - メモリ保持
-    - ファイル保存
-    """
-    is_new = user_id not in _known_user_ids
-    _known_user_ids.add(user_id)
-
-    if is_new:
-        logger.info("NEW userId detected: %s", user_id)
-        _save_user_id(user_id)
-    else:
-        logger.info("known userId: %s", user_id)
+    return True, ""
 
 
 @app.route("/callback", methods=["POST"])
-def callback():
-    # ── 署名検証 ──────────────────────────────────────────
+def callback() -> tuple[str, int]:
+    body = request.get_data() or b""
     signature = request.headers.get("X-Line-Signature", "")
-    body = request.get_data()
+    channel_secret = _get_env("LINE_CHANNEL_SECRET")
 
-    if not _verify_signature(body, signature):
-        logger.warning("request rejected: invalid or unverifiable signature")
-        abort(400)
+    if not _verify_line_signature(body, signature, channel_secret):
+        return "Forbidden", 403
 
-    # ── ペイロード解析 ────────────────────────────────────
     try:
         payload = json.loads(body.decode("utf-8"))
-    except Exception as e:
-        logger.error("JSON parse failed: %s", e)
-        abort(400)
+    except Exception:
+        return "Bad Request", 400
 
-    events = payload.get("events", [])
-    logger.info("webhook received: %d event(s)", len(events))
-
-    for event in events:
-        event_type = event.get("type", "unknown")
-        source = event.get("source", {})
-        user_id = source.get("userId", "")
-
-        logger.info("event_type=%s userId=%s", event_type, user_id if user_id else "(none)")
-
-        if user_id:
-            _handle_user_id(user_id)
+    user_id = _extract_user_id(payload)
+    if user_id:
+        try:
+            _save_user_id(user_id)
+        except Exception:
+            pass
 
     return "OK", 200
 
 
+@app.route("/notify", methods=["POST"])
+def notify() -> tuple[Any, int]:
+    expected_secret = _get_env("NOTIFY_SECRET")
+    provided_secret = request.headers.get("X-Notify-Secret", "")
+
+    if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
+
+    message = str(data.get("message", "")).strip()
+    if not message:
+        return jsonify({"ok": False, "error": "message_required"}), 400
+
+    if len(message) > MAX_MESSAGE_LENGTH:
+        message = message[:MAX_MESSAGE_LENGTH]
+
+    token = _get_env("LINE_CHANNEL_ACCESS_TOKEN")
+    user_id = _get_env("LINE_USER_ID")
+    if not token or not user_id:
+        return jsonify({"ok": False, "error": "server_env_missing"}), 500
+
+    ok, err = _push_message_to_line(user_id=user_id, token=token, message=message)
+    if not ok:
+        app.logger.error("notify_failed: %s", err)
+        return jsonify({"ok": False, "error": "line_push_failed"}), 500
+
+    return jsonify({"ok": True}), 200
+
+
 @app.route("/health", methods=["GET"])
-def health():
-    return {
-        "status": "ok",
-        "channel_secret_set": bool(LINE_CHANNEL_SECRET),
-        "known_user_ids_count": len(_known_user_ids),
-        "user_id_file": str(USER_ID_FILE),
-        "user_id_file_exists": USER_ID_FILE.exists(),
-    }, 200
+def health() -> tuple[dict[str, str], int]:
+    return {"status": "ok"}, 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
+    port = int(os.environ.get("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
